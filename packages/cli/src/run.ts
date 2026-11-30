@@ -558,7 +558,8 @@ Exit codes:
       verified)
   3   a verified patch is waiting for approval
   4   the workflow passed, but its outputs are unlike those of the last
-      passing runs (a read may have gone silent); nothing was saved
+      passing runs (a read may have gone silent) and no patch is waiting;
+      nothing was saved
 `;
 }
 

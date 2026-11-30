@@ -26,20 +26,21 @@ export function sitePage(site) {
     goto: async () => {},
     url: () => 'https://portal.example.com/',
     waitForTimeout: async () => {},
-    // A heading of null is a read that went silent: the h1 matches nothing.
-    locator: (selector) =>
-      locator(
-        selector === 'h1' && site.heading !== null,
-        site.heading === null ? [] : [site.heading],
-      ),
+    // The heading is an h1 unless the site says otherwise. Moved to an h2,
+    // the workflow's h1 read matches nothing and the run still passes.
+    locator: (selector) => {
+      const at = site.headingAt ?? 'h1';
+      return locator(selector === at, selector === at ? [site.heading] : []);
+    },
     getByRole: (_role, options) => locator(site.links.includes(options?.name ?? '')),
     getByTestId: () => locator(false),
     getByText: () => locator(false),
     getByLabel: () => locator(false),
     snapshot: async () =>
-      [...site.links.map((l) => `- link "${l}"`), `- heading "${site.heading}" [level=1]`].join(
-        '\n',
-      ),
+      [
+        ...site.links.map((l) => `- link "${l}"`),
+        `- heading "${site.heading}" [level=${(site.headingAt ?? 'h1').slice(1)}]`,
+      ].join('\n'),
   };
 }
 
@@ -76,9 +77,22 @@ export const cannotHeal = JSON.stringify({
 
 export const oldSite = { links: ['Orders'], heading: 'Order 1042' };
 export const newSite = { links: ['My orders'], heading: 'Order 1042' };
-// Passes, but the heading read matches nothing.
-export const silentSite = { links: ['Orders'], heading: null };
+// Passes, but the heading moved to an h2, so the h1 read matches nothing.
+export const silentSite = { links: ['Orders'], heading: 'Order 1042', headingAt: 'h2' };
 // Passes, but the heading reads something of another form.
 export const rewordedSite = { links: ['Orders'], heading: 'Pending' };
-// The link was renamed and the heading read matches nothing.
-export const newSilentSite = { links: ['My orders'], heading: null };
+// The link was renamed and the heading moved to an h2.
+export const newSilentSite = { links: ['My orders'], heading: 'Order 1042', headingAt: 'h2' };
+
+// A patch that reads the heading where it moved to.
+export const extractAnswer = JSON.stringify({
+  after: {
+    id: 'extract_003',
+    intent: 'Read the latest order number.',
+    action: 'extract',
+    target: { candidates: [{ kind: 'css', value: 'h2' }] },
+    schema: { type: 'string' },
+  },
+  rationale: 'The order number moved from the h1 to an h2.',
+  confidence: 0.9,
+});

@@ -82,6 +82,8 @@ Runs a workflow once against a live backend with the IR interpreter.
 
 - **If it passes**, its outputs are saved as the workflow's known-good outputs, and nothing else happens. Run it once while the site works, so a later heal has something to hold a patch to.
 - **If it passes with outputs unlike those of the last passing runs**, nothing is saved and the command exits 4. This catches a read that went silent: an extract whose selector stops matching returns `null` or an empty list, and the run still passes. Before saving, every passing run (a degraded one, or one that passed on triage's retry, included) is checked against the envelope of the last ten saved runs: the JSON types, presence, list lengths, number ranges and string forms they had in common. The report names the fields, the checks they failed and the extract steps behind them, never the values. A degraded run outside the envelope is not promoted. The check needs three saved runs; until then the output says it was not checked yet. It is deliberately loose, so a read that loses one row of several, or reads plausible wrong values of the same form, can still pass.
+  - **When every deviation is a read that came back empty** (`null`, or an empty list or table), the command re-runs the workflow once with those extract steps required to read something. The re-run fails at the first of them with a page snapshot, and that failure goes to the healer like any other: triage, a selector patch, verification against the known-good outputs from before the breakage, and a pending patch for a person (exit 3). If the healer finds no patch, or there is no provider, the command exits 4 with the reason. If the re-run passes because the read came back, no model is called and the command exits 4.
+  - **Any other deviation** (a string of another form, a number far out of range, a list far longer than before) is reported only. No re-run, no model.
 - **If it fails**, `@sfysh/healer` takes over: triage decides whether the failure is a site change at all, a model proposes a patch to the failed step, and the patched workflow is replayed live at least three times and must reproduce the known-good outputs. A patch that verifies is saved as pending and its review is printed. **Nothing a model wrote is applied** until a person runs `compile approve`.
 - **If it passes only on a fallback selector** (the step's first selector failed and a lower-ranked one worked), the run is degraded. The working selector is moved to the front of its step: a promotion, built in code with no model. It is verified the same way and held for approval like any other patch, unless `--auto-promote` is set.
 
@@ -121,8 +123,8 @@ Exit codes:
 - `0` the workflow passed, or passed on triage's single retry. Also a degraded pass whose promotion was applied (`--auto-promote`) or could not be made.
 - `1` usage, IO or validation error, or no known-good outputs yet.
 - `2` the failure was not healed: triage sent it elsewhere (re-authenticate, back off, a person), a limit stopped it, or no patch verified.
-- `3` a verified patch is waiting for approval.
-- `4` the workflow passed, but its outputs fall outside the envelope of the last passing runs. Nothing was saved or promoted. With `--json` the result carries `envelope` (the deviations, each a field path and a check) and `steps`.
+- `3` a verified patch is waiting for approval. This includes a patch for a read that went silent; with `--json` its result also carries `outsideEnvelope` (the deviations and the steps).
+- `4` the workflow passed, but its outputs fall outside the envelope of the last passing runs, and no patch is waiting. Nothing was saved or promoted. With `--json` the result carries `envelope` (the deviations, each a field path and a check) and `steps`.
 
 #### Automatic promotion (`--auto-promote`)
 

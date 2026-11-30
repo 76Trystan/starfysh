@@ -41,6 +41,9 @@ const silentSite = resolvePath(fixturesDir, 'heal-silent-site.mjs');
 const rewordedSite = resolvePath(fixturesDir, 'heal-reworded-site.mjs');
 const newSilentSite = resolvePath(fixturesDir, 'heal-new-site-silent.mjs');
 const flakySilentSite = resolvePath(fixturesDir, 'heal-flaky-silent-site.mjs');
+const silentSiteNoProvider = resolvePath(fixturesDir, 'heal-silent-site-no-provider.mjs');
+const silentSiteCannot = resolvePath(fixturesDir, 'heal-silent-site-cannot.mjs');
+const silentOnceSite = resolvePath(fixturesDir, 'heal-silent-once-site.mjs');
 
 const workflow = {
   irVersion: '1.0.0',
@@ -378,16 +381,17 @@ describe('compile heal, approve and reject', () => {
       );
     });
 
-    it('reports a read that went silent with exit code 4, and saves nothing', async () => {
+    it('reports a read that went silent with exit code 4, and saves nothing, with no provider', async () => {
       await threePasses();
       const before = readFileSync(knownGoodFile(), 'utf8');
 
-      const { code, out } = await healWith(silentSite);
+      const { code, out } = await healWith(silentSiteNoProvider);
       expect(code).toBe(4);
       expect(out).toContain('Workflow wf_orders passed.');
       expect(out).toContain('unlike those of the last 3 passing runs');
       expect(out).toContain('*.extract_003 is a null');
       expect(out).toContain('Extract steps involved: extract_003.');
+      expect(out).toContain('extract_003 read nothing. Pass --provider');
       expect(out).toContain('were not saved as known-good');
 
       // The history is untouched, so it is not poisoned for later runs or patches.
@@ -397,12 +401,83 @@ describe('compile heal, approve and reject', () => {
       expect(savedState().history).toHaveLength(4);
     });
 
-    it('reports a read of another form the same way, without quoting it', async () => {
+    it('re-runs an empty read as required, heals the failure, and holds the patch for approval', async () => {
+      await threePasses();
+      const before = readFileSync(knownGoodFile(), 'utf8');
+
+      const { code, out } = await healWith(silentSite);
+      expect(code).toBe(3);
+      expect(out).toContain('Workflow wf_orders passed, but its outputs are unlike');
+      expect(out).toContain('*.extract_003 is a null');
+      expect(out).toContain(
+        'Re-ran it with extract_003 required to read something; it failed there, and the failure went to the healer.',
+      );
+      const [id] = pendingIds();
+      expect(out).toContain(`Heal ${id} is waiting for approval.`);
+      expect(readFileSync(knownGoodFile(), 'utf8')).toBe(before);
+
+      // The heal came from the strict re-run's failure at the extract.
+      const record = (await readCorpus(join(state, 'corpus'))).records[0] as HealCorpusRecord;
+      expect(record).toMatchObject({
+        id,
+        trigger: 'failure',
+        failure: { stepId: 'extract_003', name: 'ExtractionError' },
+        triage: { rule: 'extraction_failed' },
+        outcome: { patchClass: 'selector', decision: 'awaiting_approval' },
+      });
+
+      // Approved, the workflow reads the h2 and passes inside the envelope.
+      expect((await review('approve', id!, '--reviewer', 'dana')).code).toBe(0);
+      expect(JSON.parse(readFileSync(file, 'utf8')).steps[2].target.candidates[0].value).toBe('h2');
+      const after = await healWith(silentSite);
+      expect(after.code).toBe(0);
+      expect(after.out).toContain('Outputs are within the envelope of the last 3 passing runs.');
+    });
+
+    it('carries the deviations and steps in the JSON of a heal from a strict re-run', async () => {
+      await threePasses();
+      const { code, out } = await healWith(silentSite, '--json');
+      expect(code).toBe(3);
+      expect(JSON.parse(out)).toMatchObject({
+        status: 'decided',
+        outsideEnvelope: {
+          steps: ['extract_003'],
+          envelope: { status: 'outside', deviations: [{ path: '*.extract_003', check: 'type' }] },
+        },
+      });
+    });
+
+    it('reports exit 4 with the heal outcome when the healer finds no patch', async () => {
+      await threePasses();
+      const before = readFileSync(knownGoodFile(), 'utf8');
+      const { code, out } = await healWith(silentSiteCannot);
+      expect(code).toBe(4);
+      expect(out).toContain('*.extract_003 is a null');
+      expect(out).toContain('it failed, and the healer found no patch:');
+      expect(out).toContain('failed at step extract_003');
+      expect(pendingIds()).toEqual([]);
+      expect((await readCorpus(join(state, 'corpus'))).records).toHaveLength(1);
+      expect(readFileSync(knownGoodFile(), 'utf8')).toBe(before);
+    });
+
+    it('calls no model when the strict re-run passes, and saves nothing', async () => {
+      await threePasses();
+      const before = readFileSync(knownGoodFile(), 'utf8');
+      const { code, out } = await healWith(silentOnceSite);
+      expect(code).toBe(4);
+      expect(out).toContain('and it passed: the read came back.');
+      expect((await readCorpus(join(state, 'corpus'))).records).toEqual([]);
+      expect(readFileSync(knownGoodFile(), 'utf8')).toBe(before);
+    });
+
+    it('reports a read of another form the same way, without quoting it, and calls no model', async () => {
       await threePasses();
       const { code, out } = await healWith(rewordedSite);
       expect(code).toBe(4);
       expect(out).toContain('*.extract_003 has a different form');
       expect(out).not.toContain('Pending');
+      expect(out).not.toContain('Re-ran');
+      expect((await readCorpus(join(state, 'corpus'))).records).toEqual([]);
     });
 
     it('emits the deviations and steps with --json', async () => {
@@ -421,18 +496,24 @@ describe('compile heal, approve and reject', () => {
       expect(out).not.toContain('Pending');
     });
 
-    it('builds no promotion for a degraded pass whose outputs are outside', async () => {
+    it('builds no promotion for a degraded pass whose outputs are outside, and heals the read', async () => {
       const wf = structuredClone(workflow);
       wf.steps[1]!.target!.candidates.push({ kind: 'role', value: "link[name='My orders']" });
       writeFileSync(file, JSON.stringify(wf, null, 2), 'utf8');
       await threePasses();
 
       const { code, out } = await healWith(newSilentSite);
-      expect(code).toBe(4);
-      expect(out).toContain('passed only on fallback selectors (click_002)');
-      expect(out).toContain('No promotion was built');
-      expect(pendingIds()).toEqual([]);
-      expect((await readCorpus(join(state, 'corpus'))).records).toEqual([]);
+      expect(code).toBe(3);
+      expect(out).toContain('used fallback selectors (click_002); no promotion was built.');
+      const { records } = await readCorpus(join(state, 'corpus'));
+      expect(records).toHaveLength(1);
+      // The patch is to the read, not a promotion of the link.
+      expect(records[0]).toMatchObject({
+        trigger: 'failure',
+        failure: { stepId: 'extract_003' },
+        outcome: { patchClass: 'selector' },
+      });
+      expect(pendingIds()).toHaveLength(1);
     });
 
     it("checks a retry's outputs too, after triage's single retry", async () => {

@@ -1,8 +1,9 @@
 // The first page this module hands out fails to load with a network
-// error; every later one loads, and its heading read matches nothing.
+// error; every later one loads, with the heading moved so the h1 read
+// matches nothing.
 // Triage retries a network error once, so the run recovers on the retry.
 // The count is per module instance: use this fixture in one test only.
-import { scriptedProvider, selectorAnswer, silentSite, sitePage } from './heal-site.mjs';
+import { extractAnswer, scriptedProvider, silentSite, sitePage } from './heal-site.mjs';
 
 let pages = 0;
 export const pageFactory = () => {
@@ -14,4 +15,4 @@ export const pageFactory = () => {
   }
   return page;
 };
-export const provider = scriptedProvider(selectorAnswer);
+export const provider = scriptedProvider(extractAnswer);

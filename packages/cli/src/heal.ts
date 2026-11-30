@@ -8,7 +8,10 @@
 // that passes with outputs unlike those of the last passing runs (a read
 // that now matches nothing, say) is reported as `outside_envelope` and
 // not saved, so a silent breakage cannot become what later patches are
-// held to.
+// held to. When every deviation is a read that came back empty, the run is
+// repeated with those reads required (`requireValue`), and the failure that
+// gives goes to the healer like any other. Other deviations are reported
+// and no model is called.
 //
 // A failing run goes to `heal()` with a history that persists between
 // invocations, so the daily cap and the reversion check work for a command
@@ -82,7 +85,7 @@ import {
   replay,
   stepsForDeviations,
 } from '@sfysh/verifier';
-import type { EnvelopeResult, ReplayOutcome } from '@sfysh/verifier';
+import type { EnvelopeDeviation, EnvelopeResult, ReplayOutcome } from '@sfysh/verifier';
 import { loadBackendModule, loadWorkflow } from './verify.js';
 import type { LoadedBackend } from './verify.js';
 
@@ -252,8 +255,12 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
   // The redaction of the most recent run, so everything sent to the model
   // and written to disk has that run's secrets stripped.
   let redact: RedactFn = (text) => text;
-  const runOnce = async (): Promise<ReplayOutcome> => {
-    const interpreter = createInterpreter(backend.params ? { params: backend.params } : {});
+  // `requireValue`: extract steps that must read something (a strict re-run).
+  const runOnce = async (requireValue?: readonly string[]): Promise<ReplayOutcome> => {
+    const interpreter = createInterpreter({
+      ...(backend.params ? { params: backend.params } : {}),
+      ...(requireValue !== undefined ? { requireValue } : {}),
+    });
     const report = await replay(workflow, {
       pageFactory: backend.pageFactory,
       runs: 1,
@@ -277,23 +284,14 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
     ...(backend.tolerance ? { tolerance: backend.tolerance } : {}),
   };
 
-  const first = await runOnce();
-  if (first.status === 'ok') {
-    const degraded = first.degraded ?? [];
-    const envelope = checkEnvelope(
-      await historyToCheck(paths, workflow.id, suppliedKnownGood),
-      first.outputs,
-      backend.tolerance,
-    );
-    if (envelope.status === 'outside') {
-      return outsideEnvelope({
-        opts,
-        workflow,
-        envelope,
-        lead: `Workflow ${workflow.id} passed.`,
-        degraded,
-      });
-    }
+  // A pass within the envelope (or with too little history to tell): save
+  // its outputs, then promote any degraded step.
+  const passed = async (input: {
+    envelope: EnvelopeResult;
+    degraded: DegradedStep[];
+    first: ReplayOutcome;
+  }): Promise<HealCommandResult> => {
+    const { envelope, degraded, first } = input;
     const saved = await saveKnownGood(paths, workflow, first.outputs, now());
     if (degraded.length === 0) {
       return {
@@ -324,6 +322,62 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
       redact,
       now,
     });
+  };
+
+  const hasProvider = opts.provider !== undefined || backend.provider !== undefined;
+
+  // The run handed to the healer, and how triage's single retry repeats it.
+  // Normally the first run; for a pass whose reads came back empty, a
+  // strict re-run that fails at those reads.
+  let failed = await runOnce();
+  let retry = (): Promise<ReplayOutcome> => runOnce();
+  let strict: StrictRerun | undefined;
+
+  if (failed.status === 'ok') {
+    const first = failed;
+    const degraded = first.degraded ?? [];
+    const envelope = checkEnvelope(
+      await historyToCheck(paths, workflow.id, suppliedKnownGood),
+      first.outputs,
+      backend.tolerance,
+    );
+    if (envelope.status === 'outside') {
+      const outside = {
+        opts,
+        workflow,
+        envelope,
+        lead: `Workflow ${workflow.id} passed.`,
+        degraded,
+      };
+      const steps = emptyReadSteps(workflow, first.outputs, envelope.deviations);
+      // Only an empty read becomes a failure a healer can work from. Any
+      // other deviation (a different form, a range, a list far too long)
+      // is reported, and no model is called.
+      if (steps === undefined) return outsideEnvelope(outside);
+      if (!hasProvider) {
+        return outsideEnvelope({
+          ...outside,
+          extra: [
+            `${steps.join(', ')} read nothing. Pass --provider <${PROVIDER_NAMES.join('|')}> to have it healed.`,
+          ],
+        });
+      }
+      const strictRun = (): Promise<ReplayOutcome> => runOnce(steps);
+      const again = await strictRun();
+      if (again.status === 'ok') {
+        return outsideEnvelope({
+          ...outside,
+          extra: [
+            `Re-ran it with ${steps.join(', ')} required to read something, and it passed: the read came back. Nothing to heal, but run it again before trusting it.`,
+          ],
+        });
+      }
+      failed = again;
+      retry = strictRun;
+      strict = { envelope, steps, degraded };
+    } else {
+      return passed({ envelope, degraded, first });
+    }
   }
 
   const knownGood = suppliedKnownGood ?? (await loadKnownGood(paths, workflow.id));
@@ -347,13 +401,13 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
 
   const result = await heal({
     workflow,
-    outcome: first,
+    outcome: failed,
     knownGood,
     provider,
     redact: (text) => redact(text),
     pageFactory: backend.pageFactory,
     history,
-    retry: runOnce,
+    retry,
     now,
     verify,
   });
@@ -361,6 +415,16 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
   const record = healRecord({ workflow, knownGood, result, redact, at: now() });
   const corpus = new JsonlCorpus({ dir: paths.corpus });
   await corpus.write(record);
+
+  // For a heal that came from a strict re-run: what the passing run showed,
+  // ahead of the usual report, and the same in the JSON and the result.
+  const preface = strict !== undefined ? strictPreface(workflow, strict) : [];
+  const strictJson =
+    strict !== undefined
+      ? { outsideEnvelope: { envelope: strict.envelope, steps: strict.steps } }
+      : {};
+  const strictResult =
+    strict !== undefined ? { envelope: strict.envelope, suspectSteps: strict.steps } : {};
 
   if (result.status === 'recovered') {
     const outputs = result.triage.outcome.outputs;
@@ -374,7 +438,10 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
         opts,
         workflow,
         envelope,
-        lead: `Workflow ${workflow.id} failed once and passed on a retry.`,
+        lead:
+          strict !== undefined
+            ? `Workflow ${workflow.id} passed, failed once on a strict re-run, and passed on its retry.`
+            : `Workflow ${workflow.id} failed once and passed on a retry.`,
         record,
       });
     }
@@ -387,6 +454,7 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
       envelope,
       output: render(opts.format, { status: 'recovered', healId: record.id, envelope }, () =>
         [
+          ...preface,
           `Workflow ${workflow.id} failed once and passed on a retry. Nothing to heal.`,
           `Saved the retry's outputs as known-good: ${saved}`,
           envelopeLine(envelope),
@@ -417,16 +485,19 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
       exitCode: 3,
       record,
       pending: pendingPath,
+      ...strictResult,
       output: render(
         opts.format,
         {
           status: 'decided',
           healId: record.id,
           pending: pendingPath,
+          ...strictJson,
           record: withoutShadow(record),
         },
         () =>
           [
+            ...preface,
             renderReview(result.decision, { workflow }),
             '',
             `Heal ${record.id} is waiting for approval.`,
@@ -437,6 +508,26 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
     };
   }
 
+  // A pass that went to the healer and came back without a patch is still a
+  // pass with outputs outside the envelope: report it as one, with the
+  // heal's outcome below.
+  if (strict !== undefined) {
+    return outsideEnvelope({
+      opts,
+      workflow,
+      envelope: strict.envelope,
+      lead: `Workflow ${workflow.id} passed.`,
+      degraded: strict.degraded,
+      record,
+      extra: [
+        `Re-ran it with ${strict.steps.join(', ')} required to read something; it failed, and the healer found no patch:`,
+        ...notHealedText(workflow, result, record)
+          .split('\n')
+          .map((line) => `  ${line}`),
+      ],
+    });
+  }
+
   return {
     status: result.status,
     exitCode: 2,
@@ -445,6 +536,57 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
       notHealedText(workflow, result, record),
     ),
   };
+}
+
+/** A pass whose empty reads were re-run with those reads required, and failed. */
+interface StrictRerun {
+  envelope: Extract<EnvelopeResult, { status: 'outside' }>;
+  /** The extract steps that read nothing, required on the re-run. */
+  steps: string[];
+  /** Steps the passing run took on a fallback selector; not promoted. */
+  degraded: DegradedStep[];
+}
+
+/** What a heal from a strict re-run starts its report with. */
+function strictPreface(workflow: Workflow, strict: StrictRerun): string[] {
+  return [
+    `Workflow ${workflow.id} passed, but its outputs are unlike those of the last ${strict.envelope.runs} passing runs:`,
+    ...strict.envelope.deviations.map((d) => `  - ${d.message}`),
+    `Re-ran it with ${strict.steps.join(', ')} required to read something; it failed there, and the failure went to the healer.`,
+    ...(strict.degraded.length > 0
+      ? [
+          `The passing run also used fallback selectors (${strict.degraded.map((d) => d.stepId).join(', ')}); no promotion was built.`,
+        ]
+      : []),
+    '',
+  ];
+}
+
+/**
+ * The extract steps to require on a strict re-run, when every deviation is
+ * about a read that came back empty (`null`, or an empty list or table).
+ * Undefined when any deviation is something else, or names no step: those
+ * are reported, never turned into a failure.
+ */
+function emptyReadSteps(
+  workflow: Workflow,
+  outputs: readonly unknown[],
+  deviations: readonly EnvelopeDeviation[],
+): string[] | undefined {
+  const empty = new Set<string>();
+  for (const output of outputs) {
+    if (output === null || typeof output !== 'object' || Array.isArray(output)) continue;
+    for (const [name, value] of Object.entries(output)) {
+      if (value === null || (Array.isArray(value) && value.length === 0)) empty.add(name);
+    }
+  }
+  const allEmpty = deviations.every((d) => {
+    const name = d.path.split('.')[1];
+    return name !== undefined && empty.has(name);
+  });
+  if (!allEmpty) return undefined;
+  const steps = stepsForDeviations(workflow, deviations);
+  return steps.length > 0 ? steps : undefined;
 }
 
 interface PromoteDegradedInput {
@@ -904,8 +1046,10 @@ interface OutsideEnvelopeInput {
   /** The first line: how the run ended. */
   lead: string;
   degraded?: DegradedStep[];
-  /** The corpus record, when the pass came from triage's retry. */
+  /** The corpus record, when a heal ran (triage's retry, or a strict re-run). */
   record?: HealCorpusRecord;
+  /** Lines after the deviations: what was done about them. */
+  extra?: string[];
 }
 
 /**
@@ -945,6 +1089,7 @@ function outsideEnvelope(input: OutsideEnvelopeInput): HealCommandResult {
               `It also passed only on fallback selectors (${degraded.map((d) => d.stepId).join(', ')}). No promotion was built while its outputs are in doubt.`,
             ]
           : []),
+        ...(input.extra ?? []),
         '',
         'The outputs were not saved as known-good. A read may have gone silent: a selector',
         'that now matches nothing or the wrong element. Check the page before trusting this run.',
