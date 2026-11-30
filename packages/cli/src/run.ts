@@ -557,6 +557,8 @@ Exit codes:
   2   the failure was not healed (routed elsewhere, capped, or no patch
       verified)
   3   a verified patch is waiting for approval
+  4   the workflow passed, but its outputs are unlike those of the last
+      passing runs (a read may have gone silent); nothing was saved
 `;
 }
 

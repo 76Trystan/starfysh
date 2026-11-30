@@ -27,6 +27,7 @@
 // Pure: no I/O, no model. Messages describe the field and the check, never
 // the values, which are page content.
 
+import type { Step, Workflow } from '@sfysh/ir';
 import { resolveRule } from './stability.js';
 import type { ToleranceMap } from './types.js';
 
@@ -275,4 +276,43 @@ export function shapeOf(text: string): string {
 
 function join(a: string, b: string): string {
   return a === '' ? b : `${a}.${b}`;
+}
+
+/**
+ * The extract steps a list of deviations is about, in workflow order.
+ *
+ * An output is `{ [name]: value }`, where `name` is the extract step's
+ * `bind`, or its id when it has none, so a deviation path reads
+ * `*.<name>...`. Steps nested in a `guard` or a `loop` are included. A
+ * deviation that names no extract step (the whole output object, or a name
+ * the workflow does not produce) contributes nothing; it is still reported
+ * by `checkEnvelope`.
+ */
+export function stepsForDeviations(
+  workflow: Workflow,
+  deviations: readonly Pick<EnvelopeDeviation, 'path'>[],
+): string[] {
+  const names = new Set(
+    deviations.map((d) => d.path.split('.')[1]).filter((n): n is string => n !== undefined),
+  );
+  const found: string[] = [];
+  const walk = (steps: readonly Step[]): void => {
+    for (const s of steps) {
+      const view = s as unknown as NestedStepView;
+      if (view.action === 'extract' && names.has(view.bind ?? view.id)) found.push(view.id);
+      for (const nested of [view.then, view.else, view.do]) if (nested) walk(nested);
+    }
+  };
+  walk(workflow.steps);
+  return found;
+}
+
+/** The parts of a step `stepsForDeviations` reads, whatever its action. */
+interface NestedStepView {
+  id: string;
+  action: string;
+  bind?: string;
+  then?: Step[];
+  else?: Step[];
+  do?: Step[];
 }

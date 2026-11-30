@@ -26,7 +26,12 @@ export function sitePage(site) {
     goto: async () => {},
     url: () => 'https://portal.example.com/',
     waitForTimeout: async () => {},
-    locator: (selector) => locator(selector === 'h1', [site.heading]),
+    // A heading of null is a read that went silent: the h1 matches nothing.
+    locator: (selector) =>
+      locator(
+        selector === 'h1' && site.heading !== null,
+        site.heading === null ? [] : [site.heading],
+      ),
     getByRole: (_role, options) => locator(site.links.includes(options?.name ?? '')),
     getByTestId: () => locator(false),
     getByText: () => locator(false),
@@ -71,3 +76,9 @@ export const cannotHeal = JSON.stringify({
 
 export const oldSite = { links: ['Orders'], heading: 'Order 1042' };
 export const newSite = { links: ['My orders'], heading: 'Order 1042' };
+// Passes, but the heading read matches nothing.
+export const silentSite = { links: ['Orders'], heading: null };
+// Passes, but the heading reads something of another form.
+export const rewordedSite = { links: ['Orders'], heading: 'Pending' };
+// The link was renamed and the heading read matches nothing.
+export const newSilentSite = { links: ['My orders'], heading: null };

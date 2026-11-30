@@ -3,12 +3,18 @@
 // `compile heal <file>` runs a workflow once against a live backend with
 // the IR interpreter. A passing run is the healthy case: its outputs are
 // saved as the workflow's known-good outputs, which every later patch is
-// held to, and nothing else happens. A failing run goes to `heal()` with a
-// history that persists between invocations, so the daily cap and the
-// reversion check work for a command run once per failure. Every heal is
-// written to the corpus. A verified patch is saved as pending, its review
-// is printed, and a person answers with `compile approve <id>` or
-// `compile reject <id>`.
+// held to, and nothing else happens. Before they are saved, they are
+// checked against the output envelope of the known-good history: a run
+// that passes with outputs unlike those of the last passing runs (a read
+// that now matches nothing, say) is reported as `outside_envelope` and
+// not saved, so a silent breakage cannot become what later patches are
+// held to.
+//
+// A failing run goes to `heal()` with a history that persists between
+// invocations, so the daily cap and the reversion check work for a command
+// run once per failure. Every heal is written to the corpus. A verified
+// patch is saved as pending, its review is printed, and a person answers
+// with `compile approve <id>` or `compile reject <id>`.
 //
 // A run that passes only on fallback selectors is degraded. The command
 // builds a promotion (move the candidate that worked to the front, no
@@ -68,8 +74,15 @@ import {
 import type { Provider, RedactFn } from '@sfysh/providers';
 import { DEFAULT_SECRET_ENV_PREFIX, EnvVaultResolver } from '@sfysh/runtime';
 import type { DegradedStep, VaultResolver } from '@sfysh/runtime';
-import { createInterpreter, ENVELOPE_HISTORY_RUNS, replay } from '@sfysh/verifier';
-import type { ReplayOutcome } from '@sfysh/verifier';
+import {
+  checkEnvelope,
+  createInterpreter,
+  ENVELOPE_HISTORY_RUNS,
+  MIN_ENVELOPE_RUNS,
+  replay,
+  stepsForDeviations,
+} from '@sfysh/verifier';
+import type { EnvelopeResult, ReplayOutcome } from '@sfysh/verifier';
 import { loadBackendModule, loadWorkflow } from './verify.js';
 import type { LoadedBackend } from './verify.js';
 
@@ -115,7 +128,7 @@ export interface HealCommandOptions {
   now?: () => Date;
 }
 
-export type HealCommandStatus = 'passed' | HealResult['status'];
+export type HealCommandStatus = 'passed' | 'outside_envelope' | HealResult['status'];
 
 /** What became of a degraded pass. */
 export type PromotionStatus =
@@ -130,8 +143,8 @@ export type PromotionStatus =
 
 export interface HealCommandResult {
   status: HealCommandStatus;
-  /** 0 nothing to heal, 2 not healed, 3 a patch waits for approval. */
-  exitCode: 0 | 2 | 3;
+  /** 0 nothing to heal, 2 not healed, 3 a patch waits for approval, 4 passed with outputs outside the envelope. */
+  exitCode: 0 | 2 | 3 | 4;
   output: string;
   /** The corpus record, when a heal ran. */
   record?: HealCorpusRecord;
@@ -145,6 +158,10 @@ export interface HealCommandResult {
   promotion?: PromotionStatus;
   /** Where the patched workflow was written, when a promotion was applied. */
   appliedTo?: string;
+  /** For a run that passed: how its outputs compared with the known-good history. */
+  envelope?: EnvelopeResult;
+  /** For `outside_envelope`: the extract steps whose outputs fell outside. */
+  suspectSteps?: string[];
 }
 
 /** What `compile heal` and `compile approve` keep so an applied patch can be undone. */
@@ -262,17 +279,33 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
 
   const first = await runOnce();
   if (first.status === 'ok') {
-    const saved = await saveKnownGood(paths, workflow, first.outputs, now());
     const degraded = first.degraded ?? [];
+    const envelope = checkEnvelope(
+      await historyToCheck(paths, workflow.id, suppliedKnownGood),
+      first.outputs,
+      backend.tolerance,
+    );
+    if (envelope.status === 'outside') {
+      return outsideEnvelope({
+        opts,
+        workflow,
+        envelope,
+        lead: `Workflow ${workflow.id} passed.`,
+        degraded,
+      });
+    }
+    const saved = await saveKnownGood(paths, workflow, first.outputs, now());
     if (degraded.length === 0) {
       return {
         status: 'passed',
         exitCode: 0,
         knownGoodSaved: saved,
-        output: render(opts.format, { status: 'passed', knownGoodSaved: saved }, () =>
+        envelope,
+        output: render(opts.format, { status: 'passed', knownGoodSaved: saved, envelope }, () =>
           [
             `Workflow ${workflow.id} passed. Nothing to heal.`,
             `Saved its outputs as known-good: ${saved}`,
+            envelopeLine(envelope),
           ].join('\n'),
         ),
       };
@@ -285,6 +318,7 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
       // The run just saved, with the history it was added to.
       knownGood: (await loadKnownGood(paths, workflow.id)) ?? { outputs: first.outputs },
       knownGoodSaved: saved,
+      envelope,
       backend,
       verify,
       redact,
@@ -329,16 +363,33 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
   await corpus.write(record);
 
   if (result.status === 'recovered') {
-    const saved = await saveKnownGood(paths, workflow, result.triage.outcome.outputs, now());
+    const outputs = result.triage.outcome.outputs;
+    const envelope = checkEnvelope(
+      await historyToCheck(paths, workflow.id, knownGood),
+      outputs,
+      backend.tolerance,
+    );
+    if (envelope.status === 'outside') {
+      return outsideEnvelope({
+        opts,
+        workflow,
+        envelope,
+        lead: `Workflow ${workflow.id} failed once and passed on a retry.`,
+        record,
+      });
+    }
+    const saved = await saveKnownGood(paths, workflow, outputs, now());
     return {
       status: 'recovered',
       exitCode: 0,
       record,
       knownGoodSaved: saved,
-      output: render(opts.format, { status: 'recovered', healId: record.id }, () =>
+      envelope,
+      output: render(opts.format, { status: 'recovered', healId: record.id, envelope }, () =>
         [
           `Workflow ${workflow.id} failed once and passed on a retry. Nothing to heal.`,
           `Saved the retry's outputs as known-good: ${saved}`,
+          envelopeLine(envelope),
         ].join('\n'),
       ),
     };
@@ -403,6 +454,8 @@ interface PromoteDegradedInput {
   degraded: DegradedStep[];
   knownGood: KnownGood;
   knownGoodSaved: string;
+  /** How the run's outputs compared with the history; never `outside` here. */
+  envelope: EnvelopeResult;
   backend: LoadedBackend;
   verify: HealVerifyOptions;
   redact: RedactFn;
@@ -447,11 +500,13 @@ async function promoteDegraded(input: PromoteDegradedInput): Promise<HealCommand
         `  Step ${d.stepId}: the primary selector failed; candidate #${d.candidateIndex + 1} (${d.selector.kind} ${JSON.stringify(printable(d.selector.value))}) worked.`,
     ),
     `Saved its outputs as known-good: ${input.knownGoodSaved}`,
+    envelopeLine(input.envelope),
   ];
   const base = {
     status: 'passed' as const,
     knownGoodSaved: input.knownGoodSaved,
     degraded,
+    envelope: input.envelope,
   };
 
   if (result.status === 'none') {
@@ -840,6 +895,86 @@ function vendor(name: ProviderName, model: string | undefined): Provider {
     case 'ollama':
       return new OllamaProvider(config);
   }
+}
+
+interface OutsideEnvelopeInput {
+  opts: HealCommandOptions;
+  workflow: Workflow;
+  envelope: Extract<EnvelopeResult, { status: 'outside' }>;
+  /** The first line: how the run ended. */
+  lead: string;
+  degraded?: DegradedStep[];
+  /** The corpus record, when the pass came from triage's retry. */
+  record?: HealCorpusRecord;
+}
+
+/**
+ * A run passed, but its outputs fall outside the envelope of the
+ * known-good history. Nothing is saved and nothing is promoted: a read that
+ * went silent must not become what later patches are held to. The report
+ * names fields and checks, never values, which are page content.
+ */
+function outsideEnvelope(input: OutsideEnvelopeInput): HealCommandResult {
+  const { opts, workflow, envelope, record } = input;
+  const degraded = input.degraded ?? [];
+  const steps = stepsForDeviations(workflow, envelope.deviations);
+  const json = {
+    status: 'outside_envelope',
+    envelope,
+    steps,
+    ...(degraded.length > 0 ? { degraded } : {}),
+    ...(record !== undefined ? { healId: record.id } : {}),
+  };
+  return {
+    status: 'outside_envelope',
+    exitCode: 4,
+    envelope,
+    suspectSteps: steps,
+    ...(degraded.length > 0 ? { degraded } : {}),
+    ...(record !== undefined ? { record } : {}),
+    output: render(opts.format, json, () =>
+      [
+        input.lead,
+        `But its outputs are unlike those of the last ${envelope.runs} passing runs:`,
+        ...envelope.deviations.map((d) => `  - ${d.message}`),
+        steps.length > 0
+          ? `Extract steps involved: ${steps.join(', ')}.`
+          : 'No extract step could be matched to these fields.',
+        ...(degraded.length > 0
+          ? [
+              `It also passed only on fallback selectors (${degraded.map((d) => d.stepId).join(', ')}). No promotion was built while its outputs are in doubt.`,
+            ]
+          : []),
+        '',
+        'The outputs were not saved as known-good. A read may have gone silent: a selector',
+        'that now matches nothing or the wrong element. Check the page before trusting this run.',
+      ].join('\n'),
+    ),
+  };
+}
+
+/** One line on the envelope check of a run that passed and was saved. */
+function envelopeLine(envelope: EnvelopeResult): string {
+  return envelope.status === 'insufficient_history'
+    ? `Output envelope not checked yet: ${envelope.runs} of the ${MIN_ENVELOPE_RUNS} passing runs it needs are saved.`
+    : `Outputs are within the envelope of the last ${envelope.runs} passing runs.`;
+}
+
+/**
+ * The passing runs a new pass is checked against: those of `from` (a
+ * supplied or already loaded known-good) when given, else the saved
+ * history. An unreadable saved file gives an empty history, as it does when
+ * saving, rather than failing a run that passed.
+ */
+async function historyToCheck(
+  paths: StatePaths,
+  workflowId: string,
+  from?: KnownGood,
+): Promise<unknown[][]> {
+  if (from !== undefined) return (from.history ?? [from.outputs]).slice(-ENVELOPE_HISTORY_RUNS);
+  const file = paths.knownGood(workflowId);
+  if (!existsSync(file)) return [];
+  return (await previousHistory(file, workflowId)).map((h) => h.outputs);
 }
 
 interface KnownGoodFile {

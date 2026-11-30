@@ -62,6 +62,7 @@ export {
   learnEnvelope,
   MIN_ENVELOPE_RUNS,
   shapeOf,
+  stepsForDeviations,
 } from './envelope.js';
 export type {
   EnvelopeCheck,

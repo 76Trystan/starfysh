@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { checkEnvelope, MIN_ENVELOPE_RUNS, shapeOf } from '../src/index.js';
+import type { Workflow } from '@sfysh/ir';
+import { checkEnvelope, MIN_ENVELOPE_RUNS, shapeOf, stepsForDeviations } from '../src/index.js';
 
 /** One run's outputs: a single extract of stock rows. */
 const run = (rows: { sku: string; name: string; qty: number }[]) => [{ rows }];
@@ -115,5 +116,72 @@ describe('checkEnvelope', () => {
     const result = checkEnvelope(history, run([{ sku: 'SECRETVALUE', name: 'x', qty: 99999 }]));
     expect(result.status).toBe('outside');
     expect(JSON.stringify(result)).not.toMatch(/SECRETVALUE|99999/);
+  });
+});
+
+describe('stepsForDeviations', () => {
+  const extract = (id: string, bind?: string) => ({
+    id,
+    intent: 'Read.',
+    action: 'extract',
+    target: { candidates: [{ kind: 'css', value: 'h1' }] },
+    schema: { type: 'string' },
+    ...(bind !== undefined ? { bind } : {}),
+  });
+  const workflow = {
+    irVersion: '1.0.0',
+    id: 'wf_steps',
+    name: 'Steps',
+    steps: [
+      extract('extract_001'),
+      extract('extract_002', 'rows'),
+      {
+        id: 'guard_003',
+        intent: 'If shown.',
+        action: 'guard',
+        if: { selectorVisible: '#more' },
+        then: [extract('extract_004', 'more')],
+        else: [extract('extract_005', 'fallback')],
+      },
+      {
+        id: 'loop_006',
+        intent: 'Each row.',
+        action: 'loop',
+        foreach: { candidates: [{ kind: 'css', value: 'tr' }] },
+        do: [extract('extract_007', 'sku')],
+      },
+    ],
+  } as unknown as Workflow;
+
+  it('names the extract step behind each deviation, by bind or by id, in workflow order', () => {
+    expect(
+      stepsForDeviations(workflow, [
+        { path: '*.sku' },
+        { path: '*.rows.*.qty' },
+        { path: '*.rows' },
+        { path: '*.extract_001' },
+        { path: '*.fallback' },
+      ]),
+    ).toEqual(['extract_001', 'extract_002', 'extract_005', 'extract_007']);
+  });
+
+  it('ignores a path that names no extract step', () => {
+    expect(stepsForDeviations(workflow, [{ path: '*' }, { path: '*.unknown' }])).toEqual([]);
+    // A step id is not its output name once the step has a bind.
+    expect(stepsForDeviations(workflow, [{ path: '*.extract_002' }])).toEqual([]);
+  });
+
+  it('works on what checkEnvelope returns', () => {
+    const outputs = (heading: string | null) => [{ extract_001: heading }, { rows: ['a'] }];
+    const result = checkEnvelope(
+      [outputs('Order 1'), outputs('Order 2'), outputs('Order 3')],
+      outputs(null),
+    );
+    expect(result.status).toBe('outside');
+    if (result.status !== 'outside') return;
+    expect(result.deviations).toEqual([
+      expect.objectContaining({ path: '*.extract_001', check: 'type' }),
+    ]);
+    expect(stepsForDeviations(workflow, result.deviations)).toEqual(['extract_001']);
   });
 });
