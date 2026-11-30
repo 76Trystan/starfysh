@@ -58,6 +58,7 @@ export type {
 
 export {
   checkEnvelope,
+  emptyReadSteps,
   ENVELOPE_HISTORY_RUNS,
   learnEnvelope,
   MIN_ENVELOPE_RUNS,

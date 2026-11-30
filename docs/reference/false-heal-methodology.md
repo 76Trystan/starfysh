@@ -67,7 +67,7 @@ The effects named above mean:
 - `fails`: the run fails even with selector fallback, and the healer is invoked;
 - `degrades`: the run passes only on fallback selectors, and a promotion is offered;
 - `none`: the workflow copes unaided;
-- `silent`: the run passes with different outputs, so nothing tells the healer. Starfysh does not yet detect these, and they are reported so that the gap is visible.
+- `silent`: the run passes with different outputs, so no failure tells the healer. The benchmark's healer run does not send these to the healer, and they are reported so that the gap is visible. Outside the benchmark, `compile heal` checks a passing run against the output envelope of earlier passing runs and catches some of them (see the last limitation below).
 
 **Named gaps.** Some not-healable cases are changes a person could fix but Starfysh cannot yet. They are listed by name in every report so readers can see what Starfysh cannot do: `ab_test` (the site alternates between two designs), `intermittent` (a banner that appears on some visits only), `iframe` (the element moves into a frame) and `header_alias` (a table header is renamed, and the fix would change the extract's schema).
 
@@ -209,7 +209,7 @@ These are the reasons to read the figures carefully, not only the reasons they m
 - **The fixtures are small.** Each is a single page of about eight steps. Real pages are larger and noisier, and the healer sees only the start of a long accessibility tree.
 - **One browser, one model at a time.** Runs use Chromium and name a single model. A result for one model says nothing about another.
 - **The benchmark removes the human reviewer.** That makes the false-heal rate a measure of the healer alone. In real use a reviewer sees every model-written patch first, so the rate at which a wrong patch reaches production should be lower, but it is not zero, and the benchmark does not measure it.
-- **Silent breakages are counted, not caught.** A change that leaves the workflow passing with wrong outputs never reaches the healer, so it appears in neither rate. The `silent` count shows how many such cases a suite contains.
+- **Silent breakages are counted, not caught.** A change that leaves the workflow passing with wrong outputs never reaches the healer in these runs, so it appears in neither rate. The `silent` count shows how many such cases a suite contains. A separate self-test, measured on 2026-11-30, checks what `compile heal` does with them: its output envelope catches 6 of the 8 silent cases across v1, h1 and h2 (each a read that came back empty, which it turns into a failure the healer can work from), misses the 2 that read wrong values of the right kind, and raises no alarm on any of the 22 cases the workflow survives. Whether the healer then fixes those reads has not been measured. Details are in the benchmark README.
 
 ## Reproducing the results
 

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Workflow } from '@sfysh/ir';
-import { checkEnvelope, MIN_ENVELOPE_RUNS, shapeOf, stepsForDeviations } from '../src/index.js';
+import {
+  checkEnvelope,
+  emptyReadSteps,
+  MIN_ENVELOPE_RUNS,
+  shapeOf,
+  stepsForDeviations,
+} from '../src/index.js';
 
 /** One run's outputs: a single extract of stock rows. */
 const run = (rows: { sku: string; name: string; qty: number }[]) => [{ rows }];
@@ -183,5 +189,42 @@ describe('stepsForDeviations', () => {
       expect.objectContaining({ path: '*.extract_001', check: 'type' }),
     ]);
     expect(stepsForDeviations(workflow, result.deviations)).toEqual(['extract_001']);
+  });
+
+  describe('emptyReadSteps', () => {
+    const outputs = (heading: string | null, rows: string[]) => [
+      { extract_001: heading },
+      { rows },
+    ];
+    // Lists of two or three: an empty one is below the length band.
+    const history = [
+      outputs('Order 1', ['a', 'b']),
+      outputs('Order 2', ['a', 'b', 'c']),
+      outputs('Order 3', ['a', 'b']),
+    ];
+    const deviationsOf = (now: unknown[]) => {
+      const result = checkEnvelope(history, now);
+      if (result.status !== 'outside') throw new Error('expected outside');
+      return result.deviations;
+    };
+
+    it('names the steps when every deviation is a read that came back null or empty', () => {
+      const now = outputs(null, []);
+      expect(emptyReadSteps(workflow, now, deviationsOf(now))).toEqual([
+        'extract_001',
+        'extract_002',
+      ]);
+    });
+
+    it('is undefined when any deviation is not an empty read', () => {
+      // The heading has another form, and the empty list alone does not explain it.
+      const now = outputs('Pending', []);
+      expect(emptyReadSteps(workflow, now, deviationsOf(now))).toBeUndefined();
+    });
+
+    it('is undefined when an empty output names no step', () => {
+      const now = [{ extract_001: 'Order 4' }, { rows: ['a', 'b'] }, { stray: null }];
+      expect(emptyReadSteps(workflow, now, deviationsOf(now))).toBeUndefined();
+    });
   });
 });

@@ -274,6 +274,38 @@ export function shapeOf(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * The extract steps whose reads came back empty, when that explains every
+ * deviation: each one is about an output whose value is `null` or an
+ * empty list or table. These are the steps to require on a strict re-run
+ * (the interpreter's `requireValue`), which turns the silent pass into a
+ * failure at the read, with a snapshot the healer can work from.
+ *
+ * Undefined when any deviation is something else (a different form, a
+ * range, a list far too long) or names no step. Those are for a person to
+ * look at; no healer is woken for them.
+ */
+export function emptyReadSteps(
+  workflow: Workflow,
+  outputs: readonly unknown[],
+  deviations: readonly EnvelopeDeviation[],
+): string[] | undefined {
+  const empty = new Set<string>();
+  for (const output of outputs) {
+    if (output === null || typeof output !== 'object' || Array.isArray(output)) continue;
+    for (const [name, value] of Object.entries(output)) {
+      if (value === null || (Array.isArray(value) && value.length === 0)) empty.add(name);
+    }
+  }
+  const allEmpty = deviations.every((d) => {
+    const name = d.path.split('.')[1];
+    return name !== undefined && empty.has(name);
+  });
+  if (!allEmpty) return undefined;
+  const steps = stepsForDeviations(workflow, deviations);
+  return steps.length > 0 ? steps : undefined;
+}
+
 function join(a: string, b: string): string {
   return a === '' ? b : `${a}.${b}`;
 }

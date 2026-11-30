@@ -80,12 +80,13 @@ import type { DegradedStep, VaultResolver } from '@sfysh/runtime';
 import {
   checkEnvelope,
   createInterpreter,
+  emptyReadSteps,
   ENVELOPE_HISTORY_RUNS,
   MIN_ENVELOPE_RUNS,
   replay,
   stepsForDeviations,
 } from '@sfysh/verifier';
-import type { EnvelopeDeviation, EnvelopeResult, ReplayOutcome } from '@sfysh/verifier';
+import type { EnvelopeResult, ReplayOutcome } from '@sfysh/verifier';
 import { loadBackendModule, loadWorkflow } from './verify.js';
 import type { LoadedBackend } from './verify.js';
 
@@ -560,33 +561,6 @@ function strictPreface(workflow: Workflow, strict: StrictRerun): string[] {
       : []),
     '',
   ];
-}
-
-/**
- * The extract steps to require on a strict re-run, when every deviation is
- * about a read that came back empty (`null`, or an empty list or table).
- * Undefined when any deviation is something else, or names no step: those
- * are reported, never turned into a failure.
- */
-function emptyReadSteps(
-  workflow: Workflow,
-  outputs: readonly unknown[],
-  deviations: readonly EnvelopeDeviation[],
-): string[] | undefined {
-  const empty = new Set<string>();
-  for (const output of outputs) {
-    if (output === null || typeof output !== 'object' || Array.isArray(output)) continue;
-    for (const [name, value] of Object.entries(output)) {
-      if (value === null || (Array.isArray(value) && value.length === 0)) empty.add(name);
-    }
-  }
-  const allEmpty = deviations.every((d) => {
-    const name = d.path.split('.')[1];
-    return name !== undefined && empty.has(name);
-  });
-  if (!allEmpty) return undefined;
-  const steps = stepsForDeviations(workflow, deviations);
-  return steps.length > 0 ? steps : undefined;
 }
 
 interface PromoteDegradedInput {

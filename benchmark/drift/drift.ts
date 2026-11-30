@@ -173,6 +173,12 @@ export interface Observation {
 export interface ObserveOptions extends DriftedPagesOptions {
   /** Default `'fallthrough'`, as compiled code runs. `'first'` shows what breaks. */
   candidates?: 'first' | 'fallthrough';
+  /**
+   * Extract steps that fail when they read nothing (`null`, or an empty
+   * list or table), as `compile heal` re-runs a pass whose reads came back
+   * empty. Default none: an empty read passes, as compiled code runs.
+   */
+  requireValue?: readonly string[];
 }
 
 /** Run `workflow` once on the fixture with `drifts` applied, and record what it did. */
@@ -190,7 +196,10 @@ export async function observe(
   let broken: unknown;
   const report = await replay(workflow, {
     pageFactory: pages.pageFactory,
-    runner: createInterpreter({ candidates: options.candidates ?? 'fallthrough' }),
+    runner: createInterpreter({
+      candidates: options.candidates ?? 'fallthrough',
+      ...(options.requireValue !== undefined ? { requireValue: options.requireValue } : {}),
+    }),
     runs: 1,
     dispose: async (ctx) => {
       try {
