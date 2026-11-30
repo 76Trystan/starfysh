@@ -5,6 +5,7 @@ import type { Workflow } from '@sfysh/ir';
 import {
   AssertionError,
   createWorkflowContext,
+  ExtractionError,
   PostconditionViolation,
   StepFailure,
   UnsupportedConditionError,
@@ -703,6 +704,104 @@ describe('interpreter: trace', () => {
       ['click_002', 'failed'],
       ['guard_001', 'failed'],
     ]);
+  });
+});
+
+describe('interpreter: requireValue', () => {
+  const extract = (
+    id: string,
+    css: string,
+    schema: unknown,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id,
+    intent: 'Read.',
+    action: 'extract',
+    target: { candidates: [{ kind: 'css', value: css }] },
+    schema,
+    ...extra,
+  });
+  const value = extract('extract_001', 'h1', { type: 'string' });
+  const list = extract('extract_002', 'li', { type: 'array', items: { type: 'string' } });
+  const table = extract('extract_003', 'table', { sku: 'string' });
+  const nothing = {
+    texts: {
+      'locator("h1")': [],
+      'locator("li")': [],
+      'locator("table").locator("thead th, tr:first-child th")': ['sku'],
+    },
+    count: { 'locator("table").locator("tbody tr, tr:not(:first-child)")': 0 },
+  };
+
+  it('passes an empty read by default, as generated code does', async () => {
+    const { ctx } = setup(nothing);
+    await interpretWorkflow(ctx, wf([value, list, table]));
+    expect(ctx.drainOutputs()).toEqual([
+      { extract_001: null },
+      { extract_002: [] },
+      { extract_003: [] },
+    ]);
+  });
+
+  it.each([
+    ['a single value that matched nothing', value, 'no value'],
+    ['an empty list', list, 'an empty list'],
+    ['a table with no rows', table, 'an empty list'],
+  ])('fails a listed step that reads %s with ExtractionError', async (_name, s, read) => {
+    const { ctx } = setup(nothing);
+    const thrown = await failure(createInterpreter({ requireValue: [s.id] })(ctx, wf([s])));
+    expect(thrown.step.id).toBe(s.id);
+    expect(thrown.cause).toBeInstanceOf(ExtractionError);
+    expect(thrown.message).toBe(
+      `extract step '${s.id}' read ${read}, and it is required to read something`,
+    );
+    // Nothing is emitted for the failed read.
+    expect(ctx.drainOutputs()).toEqual([]);
+  });
+
+  it('leaves steps that are not listed alone, and passes a listed step that reads something', async () => {
+    const { ctx } = setup({ texts: { 'locator("h1")': ['Orders'], 'locator("li")': [] } });
+    await createInterpreter({ requireValue: ['extract_001'] })(ctx, wf([value, list]));
+    expect(ctx.drainOutputs()).toEqual([{ extract_001: 'Orders' }, { extract_002: [] }]);
+  });
+
+  it('applies inside a foreach body, to the item that read nothing', async () => {
+    const { ctx } = setup({
+      all: { 'locator("tr")': 2 },
+      texts: { 'locator("tr").all[1].locator(".sku")': [] },
+    });
+    const thrown = await failure(
+      createInterpreter({ requireValue: ['extract_sku'] })(
+        ctx,
+        wf([
+          {
+            id: 'loop_001',
+            intent: 'Each row.',
+            action: 'loop',
+            foreach: { candidates: [{ kind: 'css', value: 'tr' }] },
+            do: [extract('extract_sku', '.sku', { type: 'string' }, { bind: 'sku' })],
+          },
+        ]),
+      ),
+    );
+    expect(thrown.step.id).toBe('extract_sku');
+    expect(ctx.drainOutputs()).toEqual([{ sku: 'text' }]);
+  });
+
+  it('gives replay() a failed outcome with a snapshot, which is what a healer needs', async () => {
+    const report = await replay(wf([nav('nav_001'), value]), {
+      pageFactory: () => loggingPage({ ...nothing, snapshot: '- heading "Orders" [level=2]' }).page,
+      runner: createInterpreter({ requireValue: ['extract_001'] }),
+      runs: 1,
+    });
+    expect(report.replays[0]?.status).toBe('failed');
+    expect(report.replays[0]?.error).toMatchObject({
+      name: 'ExtractionError',
+      stepId: 'extract_001',
+      action: 'extract',
+      selector: { kind: 'css', value: 'h1' },
+    });
+    expect(report.replays[0]?.snapshot?.text).toBe('- heading "Orders" [level=2]');
   });
 });
 

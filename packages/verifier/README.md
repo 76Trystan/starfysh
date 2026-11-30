@@ -86,11 +86,12 @@ This is the quickest way to check a workflow you have just edited: no generated 
 
 `createInterpreter(options)` builds a runner with options:
 
-| Option       | What it does                                                                                                                                                                                          |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `candidates` | `'fallthrough'` (default) retries a failed `click` or `fill` with the next ranked candidate, as generated code does. `'first'` uses only each step's primary candidate, to prove it works on its own. |
-| `params`     | Values for `{ param }` references, keyed by parameter name.                                                                                                                                           |
-| `onStep`     | Called as each step finishes with `{ stepId, action, status, durationMs, selector, candidateIndex, iterations }`.                                                                                     |
+| Option         | What it does                                                                                                                                                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `candidates`   | `'fallthrough'` (default) retries a failed `click` or `fill` with the next ranked candidate, as generated code does. `'first'` uses only each step's primary candidate, to prove it works on its own.                                                        |
+| `params`       | Values for `{ param }` references, keyed by parameter name.                                                                                                                                                                                                  |
+| `requireValue` | Extract step ids that must read something. A listed step that reads `null` or an empty list or table fails with `ExtractionError`, so the run fails with a page snapshot a healer can work from. Off by default: an empty read passes, as in generated code. |
+| `onStep`       | Called as each step finishes with `{ stepId, action, status, durationMs, selector, candidateIndex, iterations }`.                                                                                                                                            |
 
 A run that passes on a candidate after the first is **degraded**: it worked, but the primary selector is broken and the next change to that element may take the fallback with it. `ReplayOutcome.degraded` lists each such step (`{ stepId, candidateIndex, selector }`), and the trace reports the index. Treat it as a prompt to promote the working candidate. `extract` steps and `foreach` anchors always use the primary, in both executors: a read that matches nothing returns empty, so there is nothing to fall through on.
 

@@ -27,6 +27,8 @@
 //
 // - `{ param }` values come from the `params` option; the compiler
 //   cannot compile them yet.
+// - `requireValue` fails a listed extract that reads nothing. Generated
+//   code has no such option; it is off unless a caller asks for it.
 
 import {
   parseRoleSelector,
@@ -44,6 +46,7 @@ import {
   assertCondition,
   conditionHolds,
   DEFAULT_MAX_ITERATIONS,
+  ExtractionError,
   forEachItem,
   LoopLimitError,
   poll,
@@ -113,6 +116,17 @@ export interface InterpreterOptions {
    * page where several steps degrade at once.
    */
   primaryOnly?: readonly string[];
+  /**
+   * Extract step ids that must read something. A listed step that reads
+   * `null` (a single value that matched nothing) or an empty list or table
+   * fails with `ExtractionError`, which triage routes to the healer as
+   * `extraction_failed`. Steps not listed behave as they always do: an
+   * empty read passes, because some workflows read optional values on
+   * purpose. For a caller that already suspects a read went silent (its
+   * outputs fell outside the known-good envelope) and wants a failure, with
+   * a page snapshot, that a healer can work from.
+   */
+  requireValue?: readonly string[];
   /** Values for `{ param }` references, keyed by parameter name. */
   params?: Record<string, string>;
   /** Called once for every step execution, after it finishes or fails. */
@@ -281,6 +295,12 @@ class Run {
             : plan.kind === 'list'
               ? await emit.list(locator)
               : await emit.table(locator, plan.columns as ColumnSchema);
+        if (this.options.requireValue?.includes(s.id) && readNothing(value)) {
+          // The message names the step and the kind of read, never page content.
+          throw new ExtractionError(
+            `extract step '${s.id}' read ${value === null ? 'no value' : 'an empty list'}, and it is required to read something`,
+          );
+        }
         return { name: s.bind ?? s.id, value };
       }
 
@@ -430,4 +450,9 @@ function primaryOf(target: Target, stepId: string): SelectorCandidate {
   const primary = target.candidates[0];
   if (!primary) throw new InterpreterError(`step '${stepId}' has a target with no candidates`);
   return primary;
+}
+
+/** An extract result that matched nothing: `null` from a single value, or an empty list or table. */
+function readNothing(value: unknown): boolean {
+  return value === null || (Array.isArray(value) && value.length === 0);
 }
