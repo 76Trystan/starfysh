@@ -178,6 +178,9 @@ export interface CorpusOutcome {
   hash?: string;
 }
 
+/** What started a heal. See `HealCorpusRecord.trigger`. */
+export type HealTrigger = 'failure' | 'degraded' | 'envelope';
+
 /** One `heal()` run. */
 export interface HealCorpusRecord {
   corpusVersion: typeof CORPUS_VERSION;
@@ -194,8 +197,11 @@ export interface HealCorpusRecord {
    * What started the heal. `failure` (or absent, in records written before
    * promotions existed): a failed run, through triage. `degraded`: a run
    * that passed on a fallback candidate, promoted without a model.
+   * `envelope`: a run that passed with outputs outside the known-good
+   * envelope, re-run with its empty reads required; that failure went
+   * through triage.
    */
-  trigger?: 'failure' | 'degraded';
+  trigger?: HealTrigger;
   /** For a `degraded` trigger: the step and the candidate that worked. */
   degraded?: { stepId: string; candidateIndex: number; selector: SelectorCandidate };
   failure?: CorpusFailure;
@@ -278,6 +284,13 @@ export interface HealRecordInput {
   policy?: AcceptancePolicy;
   /** What `heal()` returned. */
   result: HealResult;
+  /**
+   * What started the heal. Default `failure`. Pass `envelope` when the
+   * failure came from a strict re-run of a passing run whose outputs fell
+   * outside the envelope, so the false-heal rate of those heals can be
+   * read on its own. Promotions use `promotionRecord()` instead.
+   */
+  trigger?: Exclude<HealTrigger, 'degraded'>;
   /** The redaction used for the heal. Applied to every string in the record. */
   redact: RedactFn;
   /**
@@ -308,7 +321,7 @@ export function healRecord(input: HealRecordInput): HealCorpusRecord {
     workflowId: workflow.id,
     workflowHash: hashWorkflow(workflow),
     irVersion: workflow.irVersion,
-    trigger: 'failure',
+    trigger: input.trigger ?? 'failure',
     triage: corpusTriage(result),
     knownGoodHash: canonical(input.knownGood.outputs),
     policy: input.policy ?? { mode: 'human' },

@@ -420,7 +420,7 @@ describe('compile heal, approve and reject', () => {
       const record = (await readCorpus(join(state, 'corpus'))).records[0] as HealCorpusRecord;
       expect(record).toMatchObject({
         id,
-        trigger: 'failure',
+        trigger: 'envelope',
         failure: { stepId: 'extract_003', name: 'ExtractionError' },
         triage: { rule: 'extraction_failed' },
         outcome: { patchClass: 'selector', decision: 'awaiting_approval' },
@@ -509,7 +509,7 @@ describe('compile heal, approve and reject', () => {
       expect(records).toHaveLength(1);
       // The patch is to the read, not a promotion of the link.
       expect(records[0]).toMatchObject({
-        trigger: 'failure',
+        trigger: 'envelope',
         failure: { stepId: 'extract_003' },
         outcome: { patchClass: 'selector' },
       });
@@ -555,6 +555,7 @@ describe('compile heal, approve and reject', () => {
     expect(records).toHaveLength(1);
     const record = records[0] as HealCorpusRecord;
     expect(record.id).toBe(id);
+    expect(record.trigger).toBe('failure');
     expect(record.outcome).toMatchObject({ status: 'decided', decision: 'awaiting_approval' });
     expect(record.attempts[0]!.model).toBe('fake-model-2026');
 

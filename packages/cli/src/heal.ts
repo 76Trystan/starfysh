@@ -413,7 +413,14 @@ export async function runHealCommand(opts: HealCommandOptions): Promise<HealComm
     verify,
   });
 
-  const record = healRecord({ workflow, knownGood, result, redact, at: now() });
+  const record = healRecord({
+    workflow,
+    knownGood,
+    result,
+    redact,
+    at: now(),
+    trigger: strict !== undefined ? 'envelope' : 'failure',
+  });
   const corpus = new JsonlCorpus({ dir: paths.corpus });
   await corpus.write(record);
 

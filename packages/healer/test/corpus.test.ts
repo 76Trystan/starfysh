@@ -322,6 +322,13 @@ describe('healRecord', () => {
     const base = { workflow, knownGood, result: healed.result, redact: identity };
     expect(healRecord(base).id).not.toBe(healRecord(base).id);
   });
+
+  it('records the failure trigger by default, and the envelope trigger when asked', async () => {
+    const healed = await healOn(newSite, cannotHeal);
+    const base = { workflow, knownGood, result: healed.result, redact: identity };
+    expect(healRecord(base).trigger).toBe('failure');
+    expect(healRecord({ ...base, trigger: 'envelope' }).trigger).toBe('envelope');
+  });
 });
 
 describe('reviewRecord', () => {

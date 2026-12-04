@@ -11,6 +11,7 @@ import type {
   CorpusAttempt,
   CorpusRecord,
   HealCorpusRecord,
+  HealTrigger,
   LabelVerdict,
   PatchClass,
 } from '../src/index.js';
@@ -26,7 +27,7 @@ interface HealOptions {
   score?: number;
   wouldAutoAccept?: boolean;
   envelope?: 'within' | 'outside';
-  trigger?: 'failure' | 'degraded';
+  trigger?: HealTrigger;
   status?: HealCorpusRecord['outcome']['status'];
   tokens?: number;
 }
@@ -162,7 +163,13 @@ describe('corpusReport: grouping and other counts', () => {
   const records: CorpusRecord[] = [
     healRec('s1', { decision: 'awaiting_approval', score: 0.9, tokens: 1000 }),
     review('s1', 'rejected'),
-    healRec('s2', { decision: 'awaiting_approval', score: 0.6, envelope: 'outside', tokens: 500 }),
+    healRec('s2', {
+      decision: 'awaiting_approval',
+      score: 0.6,
+      envelope: 'outside',
+      tokens: 500,
+      trigger: 'envelope',
+    }),
     healRec('s3', { decision: 'awaiting_approval', score: 0.3, workflowId: 'wf_b' }),
     label('s3', 'false_heal', 'wf_b'),
     healRec('p1', { decision: 'accepted', patchClass: 'promotion', trigger: 'degraded' }),
@@ -174,7 +181,7 @@ describe('corpusReport: grouping and other counts', () => {
   it('counts outcomes, triggers, pending, possible false heals, tokens and orphans', () => {
     const s = report.overall;
     expect(s.heals).toBe(5);
-    expect(s.byTrigger).toEqual({ failure: 4, degraded: 1 });
+    expect(s.byTrigger).toEqual({ failure: 3, degraded: 1, envelope: 1 });
     expect(s.outcomes).toEqual({ decided: 4, routed: 1 });
     expect(s.verified).toBe(4);
     expect(s.pending).toBe(2);
@@ -229,9 +236,51 @@ describe('corpusReport: grouping and other counts', () => {
     expect(text).toContain('Patch class promotion');
     expect(text).toContain('Workflow wf_b');
     expect(text).toContain('Score below 0.5: 1 heals');
+    expect(text).toContain(
+      'Heals: 5 (3 from failures, 1 from passing runs outside the envelope, 1 promotions of degraded runs)',
+    );
     expect(text).toContain('1 review or label records point at heals not in the corpus');
     expect(renderReport(report, { workflow: 'wf_b' })).toContain('False-heal rate: 100.0% (1 of 1');
     expect(renderReport(report, { workflow: 'nope' })).toBe('No heals recorded for workflow nope.');
+  });
+
+  it('splits by trigger, leaving out triggers with no heals', () => {
+    expect(Object.keys(report.byTrigger)).toEqual(['failure', 'envelope', 'degraded']);
+    expect(report.byTrigger.envelope!.heals).toBe(1);
+    expect(report.byTrigger.envelope!.possiblyFalseHeals).toBe(1);
+    expect(report.byTrigger.failure!.heals).toBe(3);
+    expect(renderReport(report)).toContain('Heals from passing runs outside the envelope');
+  });
+
+  it('reads the false-heal rate of envelope heals apart from ordinary failures', () => {
+    const records: CorpusRecord[] = [
+      healRec('e1', { decision: 'awaiting_approval', trigger: 'envelope' }),
+      label('e1', 'false_heal'),
+      healRec('f1', { decision: 'awaiting_approval' }),
+      label('f1', 'correct'),
+      healRec('f2', { decision: 'awaiting_approval' }),
+      label('f2', 'correct'),
+    ];
+    const r = corpusReport(records);
+    expect(r.overall.falseHeal.rate).toBeCloseTo(1 / 3);
+    expect(r.byTrigger.envelope!.falseHeal.rate).toBe(1);
+    expect(r.byTrigger.failure!.falseHeal.rate).toBe(0);
+    expect(r.byTrigger.degraded).toBeUndefined();
+  });
+
+  it('prints no trigger sections when every heal came from the same trigger', () => {
+    const text = renderReport(corpusReport([healRec('f1'), healRec('f2')]));
+    expect(text).not.toContain('Heals from failures');
+  });
+
+  it('counts a record with no trigger, or one it does not know, as a failure', () => {
+    const { trigger: _, ...legacy } = healRec('old');
+    const odd = { ...healRec('odd'), trigger: 'cron' } as unknown as HealCorpusRecord;
+    expect(corpusReport([legacy, odd]).overall.byTrigger).toEqual({
+      failure: 2,
+      degraded: 0,
+      envelope: 0,
+    });
   });
 });
 

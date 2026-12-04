@@ -174,6 +174,7 @@ export type {
   CorpusWriter,
   HealCorpusRecord,
   HealRecordInput,
+  HealTrigger,
   JsonlCorpusOptions,
   LabelCorpusRecord,
   LabelRecordInput,

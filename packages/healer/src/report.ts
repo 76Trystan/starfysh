@@ -26,6 +26,7 @@ import type {
   CorpusAttempt,
   CorpusRecord,
   HealCorpusRecord,
+  HealTrigger,
   LabelCorpusRecord,
   LabelVerdict,
   ReviewCorpusRecord,
@@ -84,7 +85,11 @@ export interface ScoreBandSummary {
 export interface ReportSummary {
   /** Heal records, whatever their outcome. */
   heals: number;
-  byTrigger: { failure: number; degraded: number };
+  /**
+   * Heal records by what started them. Records written before triggers
+   * existed count as `failure`.
+   */
+  byTrigger: Record<HealTrigger, number>;
   /** Heal records by outcome status (`decided`, `not_healed`, `routed`, ...). */
   outcomes: Record<string, number>;
   /** Heals with a verified, decided patch. Includes `partial`. */
@@ -117,6 +122,12 @@ export interface CorpusReport {
   byWorkflow: Record<string, ReportSummary>;
   /** By the class of the decided patch. Heals with no decided patch are not in any class. */
   byPatchClass: Partial<Record<PatchClass, ReportSummary>>;
+  /**
+   * By what started the heal, so the false-heal rate of heals from passing
+   * runs outside the envelope can be read apart from ordinary failures.
+   * Triggers with no heals are left out.
+   */
+  byTrigger: Partial<Record<HealTrigger, ReportSummary>>;
   /** Review and label records whose heal is not in the corpus. */
   orphans: number;
 }
@@ -159,13 +170,34 @@ export function corpusReport(records: readonly CorpusRecord[]): CorpusReport {
     const group = all.filter((f) => f.decided?.patchClass === cls);
     if (group.length > 0) byPatchClass[cls] = summarise(group);
   }
-  return { overall: summarise(all), byWorkflow, byPatchClass, orphans };
+  const byTrigger: Partial<Record<HealTrigger, ReportSummary>> = {};
+  for (const trigger of TRIGGERS) {
+    const group = all.filter((f) => triggerOf(f.record) === trigger);
+    if (group.length > 0) byTrigger[trigger] = summarise(group);
+  }
+  return { overall: summarise(all), byWorkflow, byPatchClass, byTrigger, orphans };
+}
+
+const TRIGGERS = ['failure', 'envelope', 'degraded'] as const satisfies readonly HealTrigger[];
+
+/** Section titles for the by-trigger split. */
+const TRIGGER_TITLES: Record<HealTrigger, string> = {
+  failure: 'Heals from failures',
+  envelope: 'Heals from passing runs outside the envelope',
+  degraded: 'Promotions of degraded runs',
+};
+
+/** A record's trigger. Absent (older records) or unknown counts as `failure`. */
+function triggerOf(record: HealCorpusRecord): HealTrigger {
+  return record.trigger === 'degraded' || record.trigger === 'envelope'
+    ? record.trigger
+    : 'failure';
 }
 
 function summarise(group: readonly HealFacts[]): ReportSummary {
   const summary: ReportSummary = {
     heals: group.length,
-    byTrigger: { failure: 0, degraded: 0 },
+    byTrigger: { failure: 0, degraded: 0, envelope: 0 },
     outcomes: {},
     verified: 0,
     partial: 0,
@@ -205,7 +237,7 @@ function summarise(group: readonly HealFacts[]): ReportSummary {
 
   for (const facts of group) {
     const { record, decided, label } = facts;
-    summary.byTrigger[record.trigger === 'degraded' ? 'degraded' : 'failure']++;
+    summary.byTrigger[triggerOf(record)]++;
     summary.outcomes[record.outcome.status] = (summary.outcomes[record.outcome.status] ?? 0) + 1;
     summary.tokens.input += record.usage.inputTokens;
     summary.tokens.output += record.usage.outputTokens;
@@ -293,7 +325,7 @@ export function renderReport(report: CorpusReport, options: { workflow?: string 
   const section = (title: string, s: ReportSummary) => {
     lines.push(title);
     lines.push(
-      `  Heals: ${s.heals} (${s.byTrigger.failure} from failures, ${s.byTrigger.degraded} promotions of degraded runs). Outcomes: ${formatCounts(s.outcomes)}.`,
+      `  Heals: ${s.heals} (${s.byTrigger.failure} from failures, ${s.byTrigger.envelope} from passing runs outside the envelope, ${s.byTrigger.degraded} promotions of degraded runs). Outcomes: ${formatCounts(s.outcomes)}.`,
     );
     lines.push(
       `  Verified: ${s.verified} (${s.partial} partial). Applied: ${s.applied.total} (${s.applied.byReviewer} approved by a person, ${s.applied.byPolicy} by policy). Waiting: ${s.pending}. Rejected: ${s.rejected}. Reverted: ${s.reverted}.`,
@@ -334,6 +366,15 @@ export function renderReport(report: CorpusReport, options: { workflow?: string 
   for (const [cls, s] of Object.entries(report.byPatchClass)) {
     lines.push('');
     section(`Patch class ${cls}`, s);
+  }
+  // Only worth a section each when the heals came from more than one trigger;
+  // otherwise every section would repeat "All workflows".
+  const triggers = Object.entries(report.byTrigger) as [HealTrigger, ReportSummary][];
+  if (triggers.length > 1) {
+    for (const [trigger, s] of triggers) {
+      lines.push('');
+      section(TRIGGER_TITLES[trigger], s);
+    }
   }
   for (const [id, s] of Object.entries(report.byWorkflow)) {
     lines.push('');
